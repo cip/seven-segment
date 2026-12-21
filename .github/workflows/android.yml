@@ -1,0 +1,72 @@
+name: Android CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Install Android SDK packages
+        run: |
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - name: JVM model tests
+        run: gradle --no-daemon :app:testDebugUnitTest
+  apk:
+    needs: test
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Install Android SDK packages
+        run: |
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - name: Allocate unique version code
+        run: bash scripts/allocate-code.sh
+      - name: Assemble debug APK
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Verify APK identity and prepare handoff
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/aapt" dump badging "$apk" > apk-badging.txt
+          grep -F "package: name='at.cip.sevensegment' versionCode='$APK_VERSION_CODE' versionName='0.1.0'" apk-badging.txt
+          "$tools/apksigner" verify --print-certs "$apk" > apk-signature.txt
+          mkdir -p handoff
+          cp "$apk" "handoff/seven-segment-0.1.0-$APK_VERSION_CODE-debug.apk"
+          cp apk-badging.txt apk-signature.txt handoff/
+          python3 - <<'PY'
+          import json, os, pathlib
+          meta = {key: os.environ[key] for key in ["GITHUB_SHA","GITHUB_REF","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","APK_VERSION_CODE"]}
+          meta.update(applicationId="at.cip.sevensegment", versionName="0.1.0", variant="debug", jvmTests="passed", emulatorTests="not run", signing="ephemeral debug; updates not guaranteed")
+          pathlib.Path("handoff/build-info.json").write_text(json.dumps(meta, indent=2))
+          PY
+          echo "Debug APK version 0.1.0 ($APK_VERSION_CODE); JVM tests passed; emulator not run. Ephemeral debug signing." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload exact debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: seven-segment-debug-${{ github.run_id }}-${{ github.run_attempt }}
+          path: handoff/
+          if-no-files-found: error
